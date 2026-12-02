@@ -70,10 +70,8 @@ def test_start_no_init(node_factory, directory):
     }
     l1 = node_factory.get_node(options=opts, cleandir=False, may_fail=True, start=False)
 
-    with pytest.raises(TimeoutError):
-        # The way we detect a failure to start is when start() is running
-        # into timeout looking for 'Server started with public key'.
-        l1.start()
+    l1.daemon.start(wait_for_initialized=False)
+    assert l1.daemon.wait() != 0
     assert l1.daemon.is_in_log(r"Could not find backup.lock in the lightning-dir")
 
 
@@ -217,10 +215,8 @@ def test_failing_restore(node_factory, directory):
     l1.db.execute("UPDATE vars SET intval = intval - 2 WHERE name = 'data_version'")
 
     section("Restarting node, should fail")
-    with pytest.raises(Exception):
-        l1.start()
-
-    l1.daemon.proc.wait()
+    l1.daemon.start(wait_for_initialized=False)
+    assert l1.daemon.wait() != 0
     section("Verifying the node died with an error")
     assert l1.daemon.is_in_log(r"lost some state") is not None
 
@@ -255,10 +251,8 @@ def test_failing_restore_socket(node_factory, directory, running_backup_server):
     l1.db.execute("UPDATE vars SET intval = intval - 2 WHERE name = 'data_version'")
 
     section("Restarting node, should fail")
-    with pytest.raises(Exception):
-        l1.start()
-
-    l1.daemon.proc.wait()
+    l1.daemon.start(wait_for_initialized=False)
+    assert l1.daemon.wait() != 0
     section("Verifying the node died with an error")
     assert l1.daemon.is_in_log(r"lost some state") is not None
 
@@ -282,11 +276,9 @@ def test_intermittent_backup(node_factory, directory):
     # Now restart adding the plugin again, and it should fail due to gaps in
     # the backup.
     l1.stop()
-    with pytest.raises(Exception):
-        l1.daemon.opts.update(opts)
-        l1.start()
-
-    l1.daemon.proc.wait()
+    l1.daemon.opts.update(opts)
+    l1.daemon.start(wait_for_initialized=False)
+    assert l1.daemon.wait() != 0
     assert l1.daemon.is_in_log(r"Backup is out of date") is not None
 
 
@@ -310,11 +302,9 @@ def test_intermittent_backup_socket(node_factory, directory, running_backup_serv
     # Now restart adding the plugin again, and it should fail due to gaps in
     # the backup.
     l1.stop()
-    with pytest.raises(Exception):
-        l1.daemon.opts.update(opts)
-        l1.start()
-
-    l1.daemon.proc.wait()
+    l1.daemon.opts.update(opts)
+    l1.daemon.start(wait_for_initialized=False)
+    assert l1.daemon.wait() != 0
     assert l1.daemon.is_in_log(r"Backup is out of date") is not None
 
 
