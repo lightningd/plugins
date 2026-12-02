@@ -19,6 +19,7 @@ def update_and_commit_badge(
     filename = os.path.join(
         ".badges" + (f"_{suffix}" if suffix else ""), f"{plugin_name}_{workflow}.json"
     )
+    os.makedirs(os.path.dirname(filename), exist_ok=True)
     with open(filename, "w") as file:
         file.write(json.dumps(json_data))
 
@@ -60,21 +61,72 @@ def check_wanted_result(result_file: str, python_versions_tested: list) -> bool:
     return False
 
 
-def push_badges_data(workflow: str, python_versions_tested: list, suffix: str = ""):
-    print("Pushing" + (f" {suffix}" if suffix else " ") + "badges data...")
-    configure_git()
+def load_gather_bundles(gather_dir: str, workflow: str) -> list[dict]:
+    bundles: list[dict] = []
+    root = Path(gather_dir)
+    if not root.exists():
+        print(
+            f"Gather directory {gather_dir} does not exist; skipping artifact import."
+        )
+        return bundles
 
-    root_path = (
-        subprocess.check_output(["git", "rev-parse", "--show-toplevel"])
-        .decode("ASCII")
-        .strip()
-    )
-    plugins = list(enumerate_plugins(Path(root_path)))
+    for path in sorted(root.rglob("gather-data.json")):
+        with open(path, "r") as f:
+            bundle = json.load(f)
+        if bundle.get("workflow") == workflow:
+            bundles.append(bundle)
+        else:
+            print(
+                f"Skipping {path} (workflow {bundle.get('workflow')!r} != {workflow!r})"
+            )
+    print(f"Loaded {len(bundles)} gather bundle(s) from {gather_dir}")
+    return bundles
 
-    subprocess.run(["git", "fetch"])
-    subprocess.run(["git", "checkout", "badges"])
-    subprocess.run(["git", "pull"])
 
+def apply_gather_bundles(bundles: list[dict], workflow: str) -> bool:
+    if not bundles:
+        return False
+
+    filenames_to_add: list[str] = []
+    for bundle in bundles:
+        python_version = bundle["python_version"]
+        for key, suffix in (("results", ""), ("reckless", "reckless")):
+            for plugin_name, result in bundle.get(key, {}).items():
+                _dir = (
+                    ".badges"
+                    + (f"_{suffix}" if suffix else "")
+                    + f"/gather_data/{workflow}/{plugin_name}"
+                )
+                filename = os.path.join(_dir, f"python{python_version}.txt")
+                os.makedirs(_dir, exist_ok=True)
+                with open(filename, "w") as file:
+                    print(f"Writing {filename}: {result}")
+                    file.write(result)
+                filenames_to_add.append(filename)
+
+    if not filenames_to_add:
+        return False
+
+    subprocess.run(["git", "add", *filenames_to_add], check=True)
+    diff = subprocess.run(["git", "diff", "--cached", "--quiet"], check=False)
+    if diff.returncode != 0:
+        subprocess.run(
+            [
+                "git",
+                "commit",
+                "-m",
+                f"Update test gather data ({workflow} workflow)",
+            ],
+            check=True,
+        )
+        return True
+    return False
+
+
+def update_badges_for_suffix(
+    plugins: list, workflow: str, python_versions_tested: list, suffix: str = ""
+) -> bool:
+    print("Updating" + (f" {suffix}" if suffix else " ") + "badges data...")
     any_changes = False
     for plugin in plugins:
         results = []
@@ -106,6 +158,36 @@ def push_badges_data(workflow: str, python_versions_tested: list, suffix: str = 
             any_changes |= update_and_commit_badge(
                 plugin.name, False, workflow, False, suffix
             )
+    return any_changes
+
+
+def push_badges_data(
+    workflow: str,
+    python_versions_tested: list,
+    gather_dir: str | None = None,
+):
+    configure_git()
+
+    root_path = (
+        subprocess.check_output(["git", "rev-parse", "--show-toplevel"])
+        .decode("ASCII")
+        .strip()
+    )
+    plugins = list(enumerate_plugins(Path(root_path)))
+    bundles = load_gather_bundles(gather_dir, workflow) if gather_dir else []
+
+    subprocess.run(
+        ["git", "fetch", "--no-recurse-submodules", "origin", "badges"], check=True
+    )
+    subprocess.run(["git", "checkout", "badges"], check=True)
+    subprocess.run(["git", "pull", "--no-recurse-submodules"], check=True)
+
+    any_changes = False
+    any_changes |= apply_gather_bundles(bundles, workflow)
+    any_changes |= update_badges_for_suffix(plugins, workflow, python_versions_tested)
+    any_changes |= update_badges_for_suffix(
+        plugins, workflow, python_versions_tested, "reckless"
+    )
 
     if any_changes:
         for _ in range(10):
@@ -137,8 +219,12 @@ if __name__ == "__main__":
         default=[],
         help="Python versions tested",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--gather-dir",
+        type=str,
+        default=None,
+        help="Directory containing shard gather-data.json artifacts",
+    )
+    args = parser.parse_intermixed_args()
 
-    push_badges_data(args.workflow, args.python_versions_tested)
-    subprocess.run(["git", "checkout", "master"])
-    push_badges_data(args.workflow, args.python_versions_tested, "reckless")
+    push_badges_data(args.workflow, args.python_versions_tested, args.gather_dir)

@@ -6,90 +6,183 @@ on:
   workflow_dispatch:
 
 jobs:
-  nightly-build-and-test:
-    name: Test PY=${{ matrix.python-version }}, BCD=${{ matrix.bitcoind-version }}, EXP=${{ matrix.experimental }}, DEP=${{ matrix.deprecated }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-        bitcoind-version: ["31.0"]
-        experimental: [1]
-        deprecated: [0]
-
+  compile:
+    name: Build Core Lightning (master)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUST_PROFILE: small
+      SCCACHE_GHA_ENABLED: "true"
     steps:
-    - uses: actions/checkout@v6
+    - name: Checkout CI helpers
+      uses: actions/checkout@v7
       with:
-        submodules: recursive
-
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v6
-      with:
-        python-version: ${{ matrix.python-version }}
-
-    - name: Install uv
-      uses: astral-sh/setup-uv@v8.1.0
-      with:
-        enable-cache: false
-
-    - name: Download Bitcoin & install binaries
-      run: |
-        export BITCOIND_VERSION=${{ matrix.bitcoind-version }}
-        wget https://bitcoincore.org/bin/bitcoin-core-${BITCOIND_VERSION}/bitcoin-${BITCOIND_VERSION}-x86_64-linux-gnu.tar.gz
-        tar -xzf bitcoin-${BITCOIND_VERSION}-x86_64-linux-gnu.tar.gz
-        sudo mv bitcoin-${BITCOIND_VERSION}/bin/* /usr/local/bin
-        rm -rf bitcoin-${BITCOIND_VERSION}-x86_64-linux-gnu.tar.gz bitcoin-${BITCOIND_VERSION}
+        sparse-checkout: .ci/apt_install.sh
+        sparse-checkout-cone-mode: false
 
     - name: Checkout Core Lightning
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         repository: 'ElementsProject/lightning'
         path: 'lightning'
         ref: master
         submodules: 'recursive'
-        fetch-depth: 0  # Required for pyln versions to be recognized
+        fetch-depth: 0  # Required for version detection
 
-    - name: Compile & install Core Lightning
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v10.4.1
+      with:
+        enable-cache: false
+
+    - name: Setup sccache
+      uses: mozilla-actions/sccache-action@v0.0.11
+
+    - name: Install build dependencies
       run: |
-        export EXPERIMENTAL_FEATURES=${{ matrix.experimental }}
-        export COMPAT=${{ matrix.deprecated }}
-        export VALGRIND=0
-        sudo apt-get install -y \
+        bash .ci/apt_install.sh \
+          autoconf \
+          automake \
           build-essential \
           gettext \
+          jq \
+          libffi-dev \
           libpq-dev \
           libsodium-dev \
           libsqlite3-dev \
-          net-tools \
-          postgresql \
+          libssl-dev \
+          libtool \
+          lowdown \
+          pkg-config \
           protobuf-compiler \
           python3 \
-          python3-pip \
-          python3-mako \
-          zlib1g-dev \
-          jq \
-          autoconf \
-          automake \
-          libtool \
-          libffi-dev \
-          lowdown
+          python3-dev \
+          zlib1g-dev
 
+    - name: Compile & package Core Lightning
+      env:
+        EXPERIMENTAL_FEATURES: 1
+        COMPAT: 0
+        VALGRIND: 0
+        RUSTC_WRAPPER: sccache
+      run: |
+        set -e
+        sccache --zero-stats
         cd lightning
-        pip3 install --user -U \
-          pip \
-          poetry \
-          poetry-plugin-export \
-          wheel \
-          blinker \
-          pytest-custom-exit-code==0.3.0 \
-          pytest-json-report
-
+        source "$HOME/.cargo/env" 2>/dev/null || true
+        rustup default stable
         uv sync --all-extras --all-groups
+        ./configure --disable-valgrind CC="sccache gcc"
+        uv run eatmydata make -j $(nproc)
+        uv run make install DESTDIR="$PWD/cln-install"
+        sccache --show-stats
+        cd ..
+        tar -C lightning -czf cln-nightly.tar.gz \
+          cln-install/usr/local \
+          contrib/pyln-testing \
+          contrib/pyln-client \
+          contrib/pyln-proto
 
-        ./configure --disable-valgrind
-        uv run make -j $(nproc)
-        sudo -E bash -c "source $HOME/.cargo/env && rustup default stable && make install"
+    - name: Upload Core Lightning build
+      uses: actions/upload-artifact@v7
+      with:
+        name: cln-nightly.tar.gz
+        path: cln-nightly.tar.gz
+        retention-days: 1
+
+  nightly-build-and-test:
+    name: Test PY=${{ matrix.python-version }}, BCD=${{ matrix.bitcoind-version }}, EXP=${{ matrix.experimental }}, DEP=${{ matrix.deprecated }} (${{ matrix.group }}/4)
+    needs:
+      - compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        group: [1, 2, 3, 4]
+        bitcoind-version: ["31.0"]
+        experimental: [1]
+        deprecated: [0]
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v10.4.1
+      with:
+        enable-cache: false
+
+    - name: Cache uv wheels
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/uv
+        key: uv-${{ runner.os }}-${{ matrix.python-version }}-s${{ matrix.group }}-4-${{ hashFiles('**/uv.lock') }}
+        restore-keys: |
+          uv-${{ runner.os }}-${{ matrix.python-version }}-s${{ matrix.group }}-4-
+          uv-${{ runner.os }}-${{ matrix.python-version }}-
+
+    - name: Install slim test runtime dependencies
+      run: |
+        bash .ci/apt_install.sh \
+          libpq5 \
+          libsodium23 \
+          libsqlite3-0
+
+    - name: Extract exact os version
+      id: exact_versions
+      run: |
+        OS_VERSION=$(lsb_release -rs)
+        echo "OS version: $OS_VERSION"
+        echo "os_version=$OS_VERSION" >> "$GITHUB_OUTPUT"
+
+    - name: Restore bitcoind cache
+      id: cache-bitcoind
+      uses: actions/cache/restore@v6
+      with:
+        path: /usr/local/bin/bitcoin*
+        key: cache-bitcoind-${{ matrix.bitcoind-version }}-${{ steps.exact_versions.outputs.os_version }}
+
+    - name: Download Bitcoin & install binaries
+      if: ${{ steps.cache-bitcoind.outputs.cache-hit != 'true' }}
+      run: |
+        export BITCOIND_VERSION=${{ matrix.bitcoind-version }}
+        wget --dns-timeout=30 --connect-timeout=30 --read-timeout=90 --tries=3 --waitretry=5 \
+          https://bitcoincore.org/bin/bitcoin-core-${BITCOIND_VERSION}/bitcoin-${BITCOIND_VERSION}-x86_64-linux-gnu.tar.gz
+        tar -xzf bitcoin-${BITCOIND_VERSION}-x86_64-linux-gnu.tar.gz
+        sudo mv bitcoin-${BITCOIND_VERSION}/bin/* /usr/local/bin
+        rm -rf bitcoin-${BITCOIND_VERSION}-x86_64-linux-gnu.tar.gz bitcoin-${BITCOIND_VERSION}
+
+    - name: Save bitcoind cache
+      uses: actions/cache/save@v6
+      if: ${{ always() && steps.cache-bitcoind.outputs.cache-hit != 'true' }}
+      with:
+        path: /usr/local/bin/bitcoin*
+        key: cache-bitcoind-${{ matrix.bitcoind-version }}-${{ steps.exact_versions.outputs.os_version }}
+
+    - name: Download Core Lightning build
+      uses: actions/download-artifact@v8
+      with:
+        name: cln-nightly.tar.gz
+
+    - name: Unpack Core Lightning binaries & pyln packages
+      run: |
+        mkdir -p lightning
+        tar -xzf cln-nightly.tar.gz -C lightning
+        sudo cp -a lightning/cln-install/usr/local/. /usr/local/
+        rm -rf lightning/cln-install cln-nightly.tar.gz
+        lightningd --version
 
     - name: Test with pytest
       run: |
@@ -98,27 +191,49 @@ jobs:
         export SLOW_MACHINE=1
         export TEST_DEBUG=1
         export TRAVIS=1
+        export VALGRIND=0
         export CLN_PATH=${{ github.workspace }}/lightning
-        uv run --no-project python3 .ci/test.py nightly ${{ matrix.python-version }} --update-badges
+        python3 .ci/test.py \
+          --balanced-group=${{ matrix.group }}/4 \
+          --gather-out=gather-data.json \
+          --timings-out=timings.json \
+          nightly ${{ matrix.python-version }}
+
+    - name: Upload test results
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: test-results-nightly-py${{ matrix.python-version }}-shard${{ matrix.group }}
+        path: |
+          gather-data.json
+          timings.json
+        if-no-files-found: ignore
+        retention-days: 7
 
   gather:
     # A dummy task that depends on the full matrix of tests, and signals completion.
     name: CI completion
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: ${{ always() }}
     needs:
       - nightly-build-and-test
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+      - name: Download test results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: test-results-nightly-*
+          path: test-results
+          merge-multiple: false
       - name: Complete
         run: |
           python_versions='3.11 3.12 3.13 3.14'
           echo "Updating badges data for nightly workflow..."
-          python3 .ci/update_badges.py nightly $(echo "$python_versions")
+          python3 .ci/update_badges.py --gather-dir test-results nightly $(echo "$python_versions")
           echo "CI completed."
