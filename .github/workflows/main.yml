@@ -11,58 +11,59 @@ on:
   pull_request:
 
 jobs:
-  build-and-test:
-    name: Test CLN=${{ matrix.config.cln-version }}, PY=${{ matrix.config.python-version }}, BCD=${{ matrix.bitcoind-version }}, EXP=${{ matrix.experimental }}, DEP=${{ matrix.deprecated }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        bitcoind-version: ["31.0"]
-        experimental: [1]
-        deprecated: [0]
-        config:
-          - cln-version: "26.06.10"
-            python-version: "3.11"
-          - cln-version: "26.06.10"
-            python-version: "3.14"
+  plan:
+    name: Plan test shards
+    runs-on: ubuntu-24.04
+    outputs:
+      run_ci: ${{ steps.set_plan.outputs.run_ci }}
+      plugin_dirs: ${{ steps.set_plan.outputs.plugin_dirs }}
+      groups: ${{ steps.set_plan.outputs.groups }}
+      group_count: ${{ steps.set_plan.outputs.group_count }}
     steps:
-    - uses: actions/checkout@v6
-      with:
-        submodules: recursive
+    - uses: actions/checkout@v7
 
     - name: Get changed files
       id: get_changed_files
       if: ${{ github.event_name == 'pull_request' }}
       uses: tj-actions/changed-files@v47
       with:
-          files: '**/*'
-          files_ignore: |
-            *.md
-            *.toml
-            *.yml
-            *.lock
-            Dockerfile
-            .gitignore
-            .gitmodules
-            .github/**
-            .ci/**
-            LICENSE
-            archived/**
+        files: '**/*'
+        files_ignore: |
+          *.md
+          *.toml
+          *.yml
+          *.lock
+          Dockerfile
+          .gitignore
+          .gitmodules
+          .github/**
+          .ci/**
+          LICENSE
+          archived/**
 
-    - name: Set plugin_dirs
-      id: set_plugin_dirs
-      if: ${{ github.event_name == 'pull_request' }}
+    - name: Set shard plan
+      id: set_plan
       run: |
+        MAX_SHARDS=4
+        if [[ "${{ github.event_name }}" == "pull_request" ]]; then
           echo "all_changed_files: ${{ steps.get_changed_files.outputs.all_changed_files }}"
           changed_files=$(echo "${{ steps.get_changed_files.outputs.all_changed_files }}" | tr ',' '\n')
           plugin_dirs=""
+          plugin_count=0
+          root_changed=false
           for file in $changed_files; do
             dir=$(dirname "$file" | cut -d'/' -f1)
-            if [[ "$dir" != "." && "${dir:0:1}" != "." && ! " ${plugin_dirs[@]} " =~ " ${dir} " ]]; then
-              plugin_dirs="${plugin_dirs} ${dir}"
+            if [[ "$dir" == "." ]]; then
+              root_changed=true
+            elif [[ "${dir:0:1}" != "." && ! " ${plugin_dirs} " =~ " ${dir} " ]]; then
+              plugin_dirs="${plugin_dirs:+$plugin_dirs }${dir}"
+              plugin_count=$((plugin_count + 1))
             fi
           done
+          if [[ "$root_changed" == "true" ]]; then
+            plugin_dirs=""
+            plugin_count=0
+          fi
           echo "plugin_dirs=${plugin_dirs}" >> "$GITHUB_OUTPUT"
 
           if [[ -n "${{ steps.get_changed_files.outputs.all_changed_files }}" ]]; then
@@ -71,16 +72,66 @@ jobs:
             echo "run_ci=false" >> "$GITHUB_OUTPUT"
           fi
 
+          if [[ "$plugin_count" -gt 0 && "$plugin_count" -lt "$MAX_SHARDS" ]]; then
+            group_count="$plugin_count"
+          else
+            group_count="$MAX_SHARDS"
+          fi
+        else
+          echo "plugin_dirs=" >> "$GITHUB_OUTPUT"
+          echo "run_ci=true" >> "$GITHUB_OUTPUT"
+          group_count="$MAX_SHARDS"
+        fi
+
+        groups=$(seq -s ',' 1 "$group_count" | awk '{print "[" $0 "]"}')
+        echo "group_count=${group_count}" >> "$GITHUB_OUTPUT"
+        echo "groups=${groups}" >> "$GITHUB_OUTPUT"
+
+  build-and-test:
+    name: Test CLN=${{ matrix.config.cln-version }}, PY=${{ matrix.config.python-version }}, BCD=${{ matrix.bitcoind-version }}, EXP=${{ matrix.experimental }}, DEP=${{ matrix.deprecated }} (${{ matrix.group }}/${{ needs.plan.outputs.group_count }})
+    needs:
+      - plan
+    if: ${{ needs.plan.outputs.run_ci == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        bitcoind-version: ["31.0"]
+        experimental: [1]
+        deprecated: [0]
+        group: ${{ fromJson(needs.plan.outputs.groups) }}
+        config:
+          - cln-version: "26.06.10"
+            python-version: "3.11"
+          - cln-version: "26.06.10"
+            python-version: "3.14"
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
     - name: Set up Python ${{ matrix.config.python-version }}
-      if: ${{ github.event_name == 'push' || steps.set_plugin_dirs.outputs.run_ci == 'true' }}
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.config.python-version }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v8.1.0
+      uses: astral-sh/setup-uv@v10.4.1
       with:
         enable-cache: false
+
+    - name: Cache uv wheels
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/uv
+        key: uv-${{ runner.os }}-${{ matrix.config.python-version }}-s${{ matrix.group }}-${{ needs.plan.outputs.group_count }}-${{ hashFiles('**/uv.lock') }}
+        restore-keys: |
+          uv-${{ runner.os }}-${{ matrix.config.python-version }}-s${{ matrix.group }}-${{ needs.plan.outputs.group_count }}-
+          uv-${{ runner.os }}-${{ matrix.config.python-version }}-
+
+    - name: Install test runtime tools
+      run: bash .ci/apt_install.sh
 
     - name: Extract exact python and os version
       id: exact_versions
@@ -90,42 +141,40 @@ jobs:
         echo "python_version=$PYTHON_VERSION" >> "$GITHUB_OUTPUT"
         OS_VERSION=$(lsb_release -rs)
         echo "OS version: $OS_VERSION"
-        echo "os_version=$OS_VERSION" >> $GITHUB_OUTPUT
+        echo "os_version=$OS_VERSION" >> "$GITHUB_OUTPUT"
 
     - name: Create cache paths
-      if: ${{ github.event_name == 'push' || steps.set_plugin_dirs.outputs.run_ci == 'true' }}
       run: |
         sudo mkdir -p /usr/local/libexec/c-lightning/plugins
         sudo chown -R $USER /usr/local/libexec
 
     - name: Restore bitcoind cache
       id: cache-bitcoind
-      if: ${{ github.event_name == 'push' || steps.set_plugin_dirs.outputs.run_ci == 'true' }}
-      uses: actions/cache@v5
+      uses: actions/cache/restore@v6
       with:
         path: /usr/local/bin/bitcoin*
         key: cache-bitcoind-${{ matrix.bitcoind-version }}-${{ steps.exact_versions.outputs.os_version }}
 
     - name: Download Bitcoin ${{ matrix.bitcoind-version }} & install binaries
-      if: ${{ steps.cache-bitcoind.outputs.cache-hit != 'true' && (github.event_name == 'push' || steps.set_plugin_dirs.outputs.run_ci == 'true') }}
+      if: ${{ steps.cache-bitcoind.outputs.cache-hit != 'true' }}
       run: |
         export BITCOIND_VERSION=${{ matrix.bitcoind-version }}
-        wget https://bitcoincore.org/bin/bitcoin-core-${BITCOIND_VERSION}/bitcoin-${BITCOIND_VERSION}-x86_64-linux-gnu.tar.gz
+        wget --dns-timeout=30 --connect-timeout=30 --read-timeout=90 --tries=3 --waitretry=5 \
+          https://bitcoincore.org/bin/bitcoin-core-${BITCOIND_VERSION}/bitcoin-${BITCOIND_VERSION}-x86_64-linux-gnu.tar.gz
         tar -xzf bitcoin-${BITCOIND_VERSION}-x86_64-linux-gnu.tar.gz
         sudo mv bitcoin-${BITCOIND_VERSION}/bin/* /usr/local/bin
         rm -rf bitcoin-${BITCOIND_VERSION}-x86_64-linux-gnu.tar.gz bitcoin-${BITCOIND_VERSION}
 
     - name: Save bitcoind cache
-      uses: actions/cache/save@v5
-      if: ${{ always() && (github.event_name == 'push' || steps.set_plugin_dirs.outputs.run_ci == 'true') && steps.cache-bitcoind.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v6
+      if: ${{ always() && steps.cache-bitcoind.outputs.cache-hit != 'true' }}
       with:
-          path: /usr/local/bin/bitcoin*
-          key: cache-bitcoind-${{ matrix.bitcoind-version }}-${{ steps.exact_versions.outputs.os_version }}
+        path: /usr/local/bin/bitcoin*
+        key: cache-bitcoind-${{ matrix.bitcoind-version }}-${{ steps.exact_versions.outputs.os_version }}
 
     - name: Restore CLN cache
       id: cache-cln
-      if: ${{ github.event_name == 'push' || steps.set_plugin_dirs.outputs.run_ci == 'true' }}
-      uses: actions/cache@v5
+      uses: actions/cache/restore@v6
       with:
         path: |
           /usr/local/bin/lightning*
@@ -134,28 +183,31 @@ jobs:
         key: cache-cln-${{ matrix.config.cln-version }}-${{ steps.exact_versions.outputs.os_version }}
 
     - name: Download Core Lightning ${{ matrix.config.cln-version }} & install binaries
-      if: ${{ steps.cache-cln.outputs.cache-hit != 'true' && (github.event_name == 'push' || steps.set_plugin_dirs.outputs.run_ci == 'true') }}
+      if: ${{ steps.cache-cln.outputs.cache-hit != 'true' }}
       id: cln-install
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        url=$(curl -s https://api.github.com/repos/ElementsProject/lightning/releases/tags/v${{ matrix.config.cln-version }} \
-          | jq '.assets[] | select(.name | contains("24.04") and contains("amd64")) | .browser_download_url' \
-          | tr -d '\"')
-        wget $url
-        sudo tar -xvf ${url##*/} -C /usr/local --strip-components=2
+        url=$(curl -fsSL --connect-timeout 30 --max-time 120 --retry 3 --retry-delay 5 \
+          -H "Authorization: Bearer ${GH_TOKEN}" \
+          https://api.github.com/repos/ElementsProject/lightning/releases/tags/v${{ matrix.config.cln-version }} \
+          | jq -r '.assets[] | select(.name | contains("24.04") and contains("amd64")) | .browser_download_url')
+        wget --dns-timeout=30 --connect-timeout=30 --read-timeout=90 --tries=3 --waitretry=5 "$url"
+        sudo tar -xvf "${url##*/}" -C /usr/local --strip-components=2
+        rm -f "${url##*/}"
 
     - name: Save CLN cache
-      uses: actions/cache/save@v5
-      if: ${{ always() && (github.event_name == 'push' || steps.set_plugin_dirs.outputs.run_ci == 'true') && steps.cache-cln.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v6
+      if: ${{ always() && steps.cache-cln.outputs.cache-hit != 'true' }}
       with:
-          path: |
-            /usr/local/bin/lightning*
-            /usr/local/bin/reckless
-            /usr/local/libexec/c-lightning
-          key: cache-cln-${{ matrix.config.cln-version }}-${{ steps.exact_versions.outputs.os_version }}
+        path: |
+          /usr/local/bin/lightning*
+          /usr/local/bin/reckless
+          /usr/local/libexec/c-lightning
+        key: cache-cln-${{ matrix.config.cln-version }}-${{ steps.exact_versions.outputs.os_version }}
 
     - name: Run pytest tests
       id: pytest_tests
-      if: ${{ github.event_name == 'push' || steps.set_plugin_dirs.outputs.run_ci == 'true' }}
       run: |
         export CLN_PATH=${{ github.workspace }}/lightning
         export COMPAT=${{ matrix.deprecated }}
@@ -165,32 +217,40 @@ jobs:
         export TRAVIS=1
         export VALGRIND=0
 
-        if [[ "${{ github.event_name }}" == 'pull_request' ]]; then
-          plugin_dirs="${{ steps.set_plugin_dirs.outputs.plugin_dirs }}"
-        else
-          plugin_dirs=""
+        plugin_dirs="${{ needs.plan.outputs.plugin_dirs }}"
+
+        extra_args=(
+          "--balanced-group=${{ matrix.group }}/${{ needs.plan.outputs.group_count }}"
+          "--timings-out=timings.json"
+        )
+        if [[ "${{ github.event_name }}" == 'push' && "${{ github.ref }}" == 'refs/heads/master' ]] || [[ "${{ github.event_name }}" == 'schedule' ]]; then
+          extra_args+=("--gather-out=gather-data.json")
         fi
 
         # Run the tests: In the case of a 'pull_request' event only the plugins in `plugin_dirs`
-        # are going to be tested; otherwise ('push' event) we test all plugins.
-
-        update_badges=''
-        if [[ "${{ github.event_name }}" == 'push' && "${{ github.ref }}" == 'refs/heads/master' ]] || [[ "${{ github.event_name }}" == 'schedule' ]]
-        then
-            update_badges='--update-badges'
-        fi
-
+        # are going to be tested; otherwise ('push' event) we test all plugins across shards.
         if [[ -z "$plugin_dirs" ]]; then
-            # Test all plugins if no specific plugins were changed
-            python3 .ci/test.py ${{ matrix.config.cln-version }} ${{ matrix.config.python-version }} $update_badges
+          python3 .ci/test.py "${extra_args[@]}" ${{ matrix.config.cln-version }} ${{ matrix.config.python-version }}
         else
-            python3 .ci/test.py ${{ matrix.config.cln-version }} ${{ matrix.config.python-version }} $update_badges $(echo "$plugin_dirs")
+          # shellcheck disable=SC2086
+          python3 .ci/test.py "${extra_args[@]}" ${{ matrix.config.cln-version }} ${{ matrix.config.python-version }} $plugin_dirs
         fi
+
+    - name: Upload test results
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: test-results-${{ matrix.config.cln-version }}-py${{ matrix.config.python-version }}-shard${{ matrix.group }}
+        path: |
+          gather-data.json
+          timings.json
+        if-no-files-found: ignore
+        retention-days: 7
 
   gather:
     # A dummy task that depends on the full matrix of tests, and signals completion.
     name: CI completion
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: ${{ always() && github.event_name == 'push' }}
     needs:
       - build-and-test
@@ -201,15 +261,21 @@ jobs:
           - cln-version: "26.06.10"
             python-versions: "3.11 3.14"
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+      - name: Download test results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: test-results-${{ matrix.cln-version }}-*
+          path: test-results
+          merge-multiple: false
       - name: Complete
         run: |
           echo "Updating badges data for ${{ matrix.cln-version }} workflow..."
-          python3 .ci/update_badges.py ${{ matrix.cln-version }} ${{ matrix.python-versions }}
+          python3 .ci/update_badges.py --gather-dir test-results ${{ matrix.cln-version }} ${{ matrix.python-versions }}
           echo "CI completed."

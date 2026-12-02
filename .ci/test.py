@@ -19,7 +19,6 @@ global_dependencies = [
     "pytest",
     "pytest-xdist",
     "pytest-timeout",
-    "poetry-plugin-export",
 ]
 
 pip_opts = ["-qq"]
@@ -138,7 +137,17 @@ def prepare_env_poetry(p: Plugin, directory: Path, workflow: str) -> bool:
     subprocess.check_call(["which", "python3"])
 
     subprocess.check_call(
-        [pip3, "install", "-U", *pip_opts, "pip", "wheel", "poetry"], cwd=p.path.parent
+        [
+            pip3,
+            "install",
+            "-U",
+            *pip_opts,
+            "pip",
+            "wheel",
+            "poetry",
+            "poetry-plugin-export",
+        ],
+        cwd=p.path.parent,
     )
 
     # Install pytest (eventually we'd want plugin authors to include
@@ -310,7 +319,72 @@ def install_dev_pyln_testing(pip_path):
     )
 
 
-def run_one(p: Plugin, workflow: str, timings: dict) -> bool:
+DEFAULT_TESTED_PLUGIN_DURATION = 120.0
+DEFAULT_GENERIC_PLUGIN_DURATION = 45.0
+
+
+def eatmydata_prefix() -> list[str]:
+    return ["eatmydata"] if shutil.which("eatmydata") else []
+
+
+def select_balanced_group(plugins: list[Plugin], spec: str) -> list[Plugin]:
+    """Select shard G of N using duration-balanced LPT bin-packing (1-indexed)."""
+    try:
+        group_s, count_s = spec.split("/", 1)
+        group = int(group_s)
+        count = int(count_s)
+        if not (1 <= group <= count):
+            raise ValueError
+    except ValueError:
+        raise ValueError(
+            f"--balanced-group expects G/N with 1 <= G <= N, got {spec!r}"
+        ) from None
+
+    if count == 1 or not plugins:
+        return plugins
+
+    # Refresh periodically from CI timings.json artifacts via .ci/update_plugin_durations.py.
+    dur_path = Path(__file__).with_name("plugin_durations.json")
+    try:
+        with open(dur_path, "r") as f:
+            durations = json.load(f)
+    except OSError:
+        durations = {}
+
+    def weight(p: Plugin) -> float:
+        default = (
+            DEFAULT_TESTED_PLUGIN_DURATION
+            if p.testfiles
+            else DEFAULT_GENERIC_PLUGIN_DURATION
+        )
+        return float(durations.get(p.name, default))
+
+    # Longest Processing Time first (LPT) greedy bin-packing across shards.
+    # Preserve original order within each shard.
+    orig_pos = {p.name: pos for pos, p in enumerate(plugins)}
+    weighted = sorted(
+        ((weight(p), p.name, p) for p in plugins),
+        key=lambda t: (-t[0], t[1]),
+    )
+    loads = [0.0] * count
+    buckets: list[list[Plugin]] = [[] for _ in range(count)]
+    for w, _, p in weighted:
+        idx = min(range(count), key=lambda i: (loads[i], i))
+        buckets[idx].append(p)
+        loads[idx] += w
+
+    selected = buckets[group - 1]
+    selected.sort(key=lambda p: orig_pos[p.name])
+    total_load = sum(loads)
+    print(
+        f"Shard {group}/{count}: {len(selected)} plugins "
+        f"(est. {loads[group - 1]:.1f}s / {total_load:.1f}s total): "
+        f"{[p.name for p in selected]}"
+    )
+    return selected
+
+
+def run_one(p: Plugin, workflow: str, timings: dict, workers: int) -> bool:
     print("Running tests on plugin {p.name}".format(p=p))
     timings[p.name] = {}
 
@@ -339,17 +413,19 @@ def run_one(p: Plugin, workflow: str, timings: dict) -> bool:
         "-vvv",
         "--timeout=600",
         "--timeout-method=thread",
+        "--durations=10",
         "--color=yes",
-        "-n=5",
+        f"-n={workers}",
     ]
 
+    em = eatmydata_prefix()
     if p.framework == "uv":
-        cmd = ["uv", "run", "pytest"] + cmd
+        cmd = ["uv", "run", *em, "pytest"] + cmd
     else:
         pytest_path = shutil.which("pytest", path=env["PATH"])
         if not pytest_path:
             raise RuntimeError(f"pytest not found in PATH:{env['PATH']}")
-        cmd = [pytest_path] + cmd
+        cmd = [*em, pytest_path] + cmd
 
     cwd = get_framework_working_dir(p)
     logging.info(f"Running `{' '.join(cmd)}` in directory {cwd}")
@@ -371,44 +447,60 @@ def run_one(p: Plugin, workflow: str, timings: dict) -> bool:
         print("::endgroup::", flush=True)
 
 
-def run_one_reckless(p: Plugin, workflow: str, timings: dict) -> bool:
+def prepare_reckless_env(root: Path, workflow: str) -> Path:
+    reckless_testing = (
+        Path(os.environ.get("GITHUB_WORKSPACE", str(root))) / ".ci" / "reckless"
+    )
+
+    print("::group::prepare-reckless-env", flush=True)
+    try:
+        if workflow == "nightly":
+            cln_path = os.environ["CLN_PATH"]
+            subprocess.check_call(
+                [
+                    "uv",
+                    "add",
+                    "--dev",
+                    "--editable",
+                    cln_path + "/contrib/pyln-testing",
+                    cln_path + "/contrib/pyln-client",
+                    cln_path + "/contrib/pyln-proto",
+                ],
+                cwd=reckless_testing,
+            )
+        else:
+            pyln_version = re.sub(r"\.0(\d+)", r".\1", workflow)
+            subprocess.check_call(
+                [
+                    "uv",
+                    "add",
+                    "--dev",
+                    f"pyln-testing=={pyln_version}",
+                    f"pyln-client=={pyln_version}",
+                    f"pyln-proto=={pyln_version}",
+                ],
+                cwd=reckless_testing,
+            )
+    finally:
+        print("::endgroup::", flush=True)
+
+    return reckless_testing
+
+
+def run_one_reckless(
+    p: Plugin, reckless_testing: Path, root: Path, timings: dict
+) -> bool:
     print("Running reckless with plugin {p.name}".format(p=p))
 
     print("::group::{p.name}-reckless".format(p=p), flush=True)
 
-    reckles_testing = os.environ["GITHUB_WORKSPACE"] + "/.ci/reckless"
-
-    if workflow == "nightly":
-        cln_path = os.environ["CLN_PATH"]
-        subprocess.check_call(
-            [
-                "uv",
-                "add",
-                "--dev",
-                "--editable",
-                cln_path + "/contrib/pyln-testing",
-                cln_path + "/contrib/pyln-client",
-                cln_path + "/contrib/pyln-proto",
-            ],
-            cwd=reckles_testing,
-        )
-    else:
-        pyln_version = re.sub(r"\.0(\d+)", r".\1", workflow)
-        subprocess.check_call(
-            [
-                "uv",
-                "add",
-                "--dev",
-                f"pyln-testing=={pyln_version}",
-                f"pyln-client=={pyln_version}",
-                f"pyln-proto=={pyln_version}",
-            ],
-            cwd=reckles_testing,
-        )
+    env = os.environ.copy()
+    env.setdefault("GITHUB_WORKSPACE", str(root))
 
     cmd = [
         "uv",
         "run",
+        *eatmydata_prefix(),
         "pytest",
         "-vvv",
         "--timeout=600",
@@ -424,7 +516,8 @@ def run_one_reckless(p: Plugin, workflow: str, timings: dict) -> bool:
         subprocess.check_call(
             cmd,
             stderr=subprocess.STDOUT,
-            cwd=reckles_testing,
+            env=env,
+            cwd=reckless_testing,
         )
         timings[p.name]["reckless"] = time.perf_counter() - start_tests
         return True
@@ -516,27 +609,83 @@ def gather_old_failures(old_failures: list, workflow: str, suffix: str = ""):
     print("Gather old" + (f" {suffix}" if suffix else " ") + "failures...")
     configure_git()
 
-    subprocess.run(["git", "fetch", "origin", "badges"], check=True)
-    subprocess.run(["git", "checkout", "badges"], check=True)
+    subprocess.run(
+        ["git", "fetch", "--no-recurse-submodules", "--depth=1", "origin", "badges"],
+        check=True,
+    )
 
     directory = ".badges" + (f"_{suffix}" if suffix else "")
+    listing = subprocess.run(
+        ["git", "ls-tree", "--name-only", "origin/badges", f"{directory}/"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
 
-    for filename in os.listdir(directory):
+    for file_path in listing.stdout.splitlines():
+        filename = os.path.basename(file_path)
         if filename.endswith(f"_{workflow}.json"):
-            file_path = os.path.join(directory, filename)
             plugin_name = filename.rsplit(f"_{workflow}.json", 1)[0]
-
-            with open(file_path, "r") as file:
-                data = json.load(file)
-                if data["color"] == "red":
-                    old_failures.append(plugin_name)
+            content = subprocess.check_output(
+                ["git", "show", f"origin/badges:{file_path}"]
+            ).decode("utf-8")
+            data = json.loads(content)
+            if data.get("color") == "red":
+                old_failures.append(plugin_name)
 
     print(f"Old failures: {old_failures}")
     print("Done.")
 
 
+def write_timings_file(path: str, timings: dict) -> None:
+    payload = {}
+    for plugin, phases in sorted(timings.items()):
+        entry = {}
+        total = 0.0
+        for key in ("env", "tests", "reckless"):
+            val = phases.get(key)
+            if val is not None:
+                entry[key] = round(val, 2)
+                total += val
+        entry["total"] = round(total, 2)
+        payload[plugin] = entry
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+
+
+def write_gather_bundle(
+    path: str,
+    workflow: str,
+    python_version: str,
+    results_data: dict,
+    reckless_data: dict,
+) -> None:
+    payload = {
+        "workflow": workflow,
+        "python_version": python_version,
+        "results": results_data,
+        "reckless": reckless_data,
+    }
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+
+
 def run_all(
-    workflow: str, python_version: str, update_badges: bool, plugin_names: list
+    workflow: str,
+    python_version: str,
+    update_badges: bool,
+    plugin_names: list,
+    balanced_group: str | None = None,
+    workers: int | None = None,
+    gather_out: str | None = None,
+    timings_out: str | None = None,
 ):
     root_path = (
         subprocess.check_output(["git", "rev-parse", "--show-toplevel"])
@@ -557,16 +706,27 @@ def run_all(
     else:
         print("Testing all plugins in {root}".format(root=root))
 
-    timings = {}
-    results = [(p, run_one(p, workflow, timings)) for p in plugins]
+    if balanced_group:
+        plugins = select_balanced_group(plugins, balanced_group)
+
+    if workers is None:
+        workers = (os.cpu_count() or 4) + 1
+
+    timings: dict[str, dict[str, float]] = {}
+    results = []
+    results_reckless = []
+
+    if plugins:
+        results = [(p, run_one(p, workflow, timings, workers)) for p in plugins]
+        reckless_testing = prepare_reckless_env(root, workflow)
+        results_reckless = [
+            (p, run_one_reckless(p, reckless_testing, root, timings)) for p in plugins
+        ]
+    else:
+        print("No plugins assigned to this shard, skipping test execution.")
+
     success = all([t[1] for t in results])
-
-    results_reckless = [(p, run_one_reckless(p, workflow, timings)) for p in plugins]
     success_reckless = all([t[1] for t in results_reckless])
-
-    # restore the pyproject.toml and uv.lock changes from adding the
-    # CLN specific pyln versions so we can switch branches
-    subprocess.run(["git", "reset", "--hard"], check=True)
 
     print("Timings:")
     for plugin, phases in timings.items():
@@ -580,6 +740,17 @@ def run_all(
 
         print(f"{plugin:<35} env:{env_str}  tests:{tests_str}  reckless:{reckless_str}")
 
+    if timings_out:
+        write_timings_file(timings_out, timings)
+
+    results_data = collect_gather_data(results, success)
+    reckless_data = collect_gather_data(results_reckless, success_reckless, False)
+
+    if gather_out:
+        write_gather_bundle(
+            gather_out, workflow, python_version, results_data, reckless_data
+        )
+
     old_failures = []
     if not success and plugin_names == []:
         gather_old_failures(old_failures, workflow)
@@ -588,16 +759,12 @@ def run_all(
     if not success_reckless and plugin_names == []:
         gather_old_failures(old_failures_reckless, workflow, "reckless")
 
-    if update_badges:
-        push_gather_data(
-            collect_gather_data(results, success), workflow, python_version
-        )
-        push_gather_data(
-            collect_gather_data(results_reckless, success_reckless, False),
-            workflow,
-            python_version,
-            "reckless",
-        )
+    if update_badges and not gather_out:
+        # restore the pyproject.toml and uv.lock changes from adding the
+        # CLN specific pyln versions so we can switch branches
+        subprocess.run(["git", "reset", "--hard"], check=True)
+        push_gather_data(results_data, workflow, python_version)
+        push_gather_data(reckless_data, workflow, python_version, "reckless")
 
     if not success or not success_reckless:
         print("The following tests failed:")
@@ -627,9 +794,42 @@ if __name__ == "__main__":
     parser.add_argument(
         "--update-badges",
         action="store_true",
-        help="Whether badges data should be updated",
+        help="Whether badges data should be pushed directly to the badges branch",
+    )
+    parser.add_argument(
+        "--balanced-group",
+        type=str,
+        default=None,
+        help="Run shard G of N using duration-balanced LPT bin-packing (format: G/N, 1-indexed)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Number of pytest-xdist workers per plugin (default: nproc + 1)",
+    )
+    parser.add_argument(
+        "--gather-out",
+        type=str,
+        default=None,
+        help="Write badge gather data JSON to this path instead of pushing to badges branch",
+    )
+    parser.add_argument(
+        "--timings-out",
+        type=str,
+        default=None,
+        help="Write measured per-plugin timings JSON to this path",
     )
     parser.add_argument("plugins", nargs="*", default=[], help="List of plugins")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
 
-    run_all(args.workflow, args.python_version, args.update_badges, args.plugins)
+    run_all(
+        args.workflow,
+        args.python_version,
+        args.update_badges,
+        args.plugins,
+        balanced_group=args.balanced_group,
+        workers=args.workers,
+        gather_out=args.gather_out,
+        timings_out=args.timings_out,
+    )
