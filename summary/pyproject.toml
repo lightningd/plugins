@@ -8,7 +8,7 @@ requires-python = ">=3.11"
 dependencies = [
     "pyln-client>=26.6.9",
     "requests[socks]>=2.34.2",
-    "packaging>=26.3",
+    "packaging>=26.4",
 ]
 
 [dependency-groups]
