@@ -21,71 +21,16 @@ jobs:
       group_count: ${{ steps.set_plan.outputs.group_count }}
     steps:
     - uses: actions/checkout@v7
-
-    - name: Get changed files
-      id: get_changed_files
-      if: ${{ github.event_name == 'pull_request' }}
-      uses: tj-actions/changed-files@v47
       with:
-        files: '**/*'
-        files_ignore: |
-          *.md
-          *.toml
-          *.yml
-          *.lock
-          Dockerfile
-          .gitignore
-          .gitmodules
-          .github/**
-          .ci/**
-          LICENSE
-          archived/**
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
 
     - name: Set shard plan
       id: set_plan
       run: |
-        MAX_SHARDS=4
-        if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-          echo "all_changed_files: ${{ steps.get_changed_files.outputs.all_changed_files }}"
-          changed_files=$(echo "${{ steps.get_changed_files.outputs.all_changed_files }}" | tr ',' '\n')
-          plugin_dirs=""
-          plugin_count=0
-          root_changed=false
-          for file in $changed_files; do
-            dir=$(dirname "$file" | cut -d'/' -f1)
-            if [[ "$dir" == "." ]]; then
-              root_changed=true
-            elif [[ "${dir:0:1}" != "." && ! " ${plugin_dirs} " =~ " ${dir} " ]]; then
-              plugin_dirs="${plugin_dirs:+$plugin_dirs }${dir}"
-              plugin_count=$((plugin_count + 1))
-            fi
-          done
-          if [[ "$root_changed" == "true" ]]; then
-            plugin_dirs=""
-            plugin_count=0
-          fi
-          echo "plugin_dirs=${plugin_dirs}" >> "$GITHUB_OUTPUT"
-
-          if [[ -n "${{ steps.get_changed_files.outputs.all_changed_files }}" ]]; then
-            echo "run_ci=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run_ci=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          if [[ "$plugin_count" -gt 0 && "$plugin_count" -lt "$MAX_SHARDS" ]]; then
-            group_count="$plugin_count"
-          else
-            group_count="$MAX_SHARDS"
-          fi
-        else
-          echo "plugin_dirs=" >> "$GITHUB_OUTPUT"
-          echo "run_ci=true" >> "$GITHUB_OUTPUT"
-          group_count="$MAX_SHARDS"
-        fi
-
-        groups=$(seq -s ',' 1 "$group_count" | awk '{print "[" $0 "]"}')
-        echo "group_count=${group_count}" >> "$GITHUB_OUTPUT"
-        echo "groups=${groups}" >> "$GITHUB_OUTPUT"
+        python3 .ci/plan.py \
+          --event-name "${{ github.event_name }}" \
+          --base-sha "${{ github.event.pull_request.base.sha }}" \
+          --max-shards 4
 
   build-and-test:
     name: Test CLN=${{ matrix.config.cln-version }}, PY=${{ matrix.config.python-version }}, BCD=${{ matrix.bitcoind-version }}, EXP=${{ matrix.experimental }}, DEP=${{ matrix.deprecated }} (${{ matrix.group }}/${{ needs.plan.outputs.group_count }})
