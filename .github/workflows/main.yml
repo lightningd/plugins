@@ -47,6 +47,10 @@ jobs:
         deprecated: [0]
         group: ${{ fromJson(needs.plan.outputs.groups) }}
         config:
+          - cln-version: "26.12"
+            python-version: "3.11"
+          - cln-version: "26.12"
+            python-version: "3.14"
           - cln-version: "26.06.10"
             python-version: "3.11"
           - cln-version: "26.06.10"
@@ -136,7 +140,11 @@ jobs:
         url=$(curl -fsSL --connect-timeout 30 --max-time 120 --retry 3 --retry-delay 5 \
           -H "Authorization: Bearer ${GH_TOKEN}" \
           https://api.github.com/repos/ElementsProject/lightning/releases/tags/v${{ matrix.config.cln-version }} \
-          | jq -r '.assets[] | select(.name | contains("24.04") and contains("amd64")) | .browser_download_url')
+          | jq -r '([.assets[] | select(.name | contains("static") and contains("amd64")) | .browser_download_url] + [.assets[] | select(.name | contains("24.04") and contains("amd64")) | .browser_download_url]) | first // empty')
+        if [[ -z "$url" ]]; then
+          echo "No matching amd64 release asset found for v${{ matrix.config.cln-version }}" >&2
+          exit 1
+        fi
         wget --dns-timeout=30 --connect-timeout=30 --read-timeout=90 --tries=3 --waitretry=5 "$url"
         sudo tar -xvf "${url##*/}" -C /usr/local --strip-components=2
         rm -f "${url##*/}"
@@ -203,6 +211,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - cln-version: "26.12"
+            python-versions: "3.11 3.14"
           - cln-version: "26.06.10"
             python-versions: "3.11 3.14"
     steps:
